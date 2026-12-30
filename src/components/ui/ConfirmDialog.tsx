@@ -11,6 +11,7 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   destructive?: boolean;
   hideCancel?: boolean;
+  dismissOnBackdrop?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -23,15 +24,24 @@ export function ConfirmDialog({
   cancelLabel = 'Cancel',
   destructive = false,
   hideCancel = false,
+  dismissOnBackdrop = true,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
   const { tokens } = useTheme();
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={dismissOnBackdrop ? onCancel : undefined}
+    >
       <View style={styles.overlay}>
-        <Pressable style={styles.backdrop} onPress={onCancel} />
+        <Pressable
+          style={styles.backdrop}
+          onPress={dismissOnBackdrop ? onCancel : undefined}
+        />
         <View
           style={[
             styles.card,

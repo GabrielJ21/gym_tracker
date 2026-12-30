@@ -9,8 +9,14 @@ interface SettingRow {
   value: string;
 }
 
-function isValidThemeId(val: string): val is ThemeId {
-  return Object.prototype.hasOwnProperty.call(THEMES, val);
+function resolveThemeId(val: string): ThemeId {
+  if (val === 'amethyst') {
+    return 'crimson';
+  }
+  if (Object.prototype.hasOwnProperty.call(THEMES, val)) {
+    return val as ThemeId;
+  }
+  return DEFAULT_APP_SETTINGS.active_theme;
 }
 
 function isValidWeightUnit(val: string): val is WeightUnit {
@@ -31,8 +37,17 @@ export const settingsRepo = {
     const barWeight = Number(map.get('default_bar_weight_kg'));
     const defaultRest = Number(map.get('default_rest_seconds'));
 
+    const resolvedTheme = resolveThemeId(rawTheme);
+    if (rawTheme === 'amethyst') {
+      // Persist migrated theme ID silently so future reads are canonical
+      db.runAsync(
+        `UPDATE app_settings SET value = ?, updated_at = ? WHERE key = 'active_theme'`,
+        [resolvedTheme, nowIso()]
+      ).catch(() => {});
+    }
+
     return {
-      active_theme: isValidThemeId(rawTheme) ? rawTheme : DEFAULT_APP_SETTINGS.active_theme,
+      active_theme: resolvedTheme,
       weight_unit: isValidWeightUnit(rawUnit) ? rawUnit : DEFAULT_APP_SETTINGS.weight_unit,
       show_rir_column: safeJsonParse<boolean>(
         map.get('show_rir_column'),

@@ -7,6 +7,7 @@ import { NumericText } from '../../src/components/ui/NumericText';
 import { APP_CONFIG } from '../../src/constants/config';
 import { STRINGS } from '../../src/constants/strings';
 import { useSettingsStore } from '../../src/store/useSettingsStore';
+import { useWorkoutStore } from '../../src/store/useWorkoutStore';
 import { useTheme } from '../../src/theme/ThemeContext';
 
 export default function SettingsScreen() {
@@ -14,11 +15,15 @@ export default function SettingsScreen() {
   const settings = useSettingsStore((s) => s.settings);
   const setWeightUnit = useSettingsStore((s) => s.setWeightUnit);
   const setShowRirColumn = useSettingsStore((s) => s.setShowRirColumn);
+  const hasActiveSession = useWorkoutStore((s) => Boolean(s.session));
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: tokens.bg }]} edges={['top']}>
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          hasActiveSession ? { paddingBottom: 112 } : null,
+        ]}
         showsVerticalScrollIndicator={false}
       >
         <Text style={[styles.screenTitle, { color: tokens.textPrimary }]}>

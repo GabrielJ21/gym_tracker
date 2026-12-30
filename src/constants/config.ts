@@ -54,9 +54,9 @@ export const ROUTINE_ACCENT_SWATCHES: readonly string[] = [
   '#C8FF2E',
   '#FF6B2C',
   '#38BDF8',
-  '#A855F7',
+  '#EF233C',
+  '#88AD46',
   '#10B981',
-  '#F43F5E',
   '#F59E0B',
   '#6366F1',
 ] as const;

@@ -1,7 +1,20 @@
-import type { SetType, SyncStatus, Workout, WorkoutExercise, WorkoutSet } from '../../types/models';
+import { STRINGS } from '../../constants/strings';
+import type {
+  ActiveWorkoutExerciseBlock,
+  Equipment,
+  HistoricalPRBaseline,
+  HydratedActiveWorkout,
+  MuscleGroup,
+  SetType,
+  SyncStatus,
+  Workout,
+  WorkoutExercise,
+  WorkoutSet,
+} from '../../types/models';
 import { computeEpley1RM } from '../../utils/format';
 import { getDatabase } from '../database';
-import { nowIso } from './base';
+import { createSyncMetadata, generateId, nowIso, safeJsonParse } from './base';
+import { routineRepo } from './routineRepo';
 
 interface WorkoutRow {
   id: string;
@@ -18,7 +31,7 @@ interface WorkoutRow {
   sync_status: SyncStatus;
 }
 
-interface WorkoutExerciseRow {
+interface JoinedWorkoutExerciseRow {
   id: string;
   workout_id: string;
   exercise_id: string;
@@ -29,6 +42,14 @@ interface WorkoutExerciseRow {
   updated_at: string;
   deleted_at: string | null;
   sync_status: SyncStatus;
+  exercise_name: string;
+  muscle_group: MuscleGroup;
+  secondary_muscles: string;
+  equipment: Equipment;
+  pinned_note: string;
+  default_rest_seconds: number;
+  ex_target_rep_min: number | null;
+  ex_target_rep_max: number | null;
 }
 
 interface WorkoutSetRow {
@@ -60,21 +81,6 @@ function mapWorkoutRow(row: WorkoutRow): Workout {
     duration_seconds: row.duration_seconds,
     notes: row.notes ?? '',
     is_completed: row.is_completed === 1,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-    deleted_at: row.deleted_at,
-    sync_status: row.sync_status,
-  };
-}
-
-function mapWorkoutExerciseRow(row: WorkoutExerciseRow): WorkoutExercise {
-  return {
-    id: row.id,
-    workout_id: row.workout_id,
-    exercise_id: row.exercise_id,
-    sort_order: row.sort_order,
-    superset_group_id: row.superset_group_id,
-    session_note: row.session_note ?? '',
     created_at: row.created_at,
     updated_at: row.updated_at,
     deleted_at: row.deleted_at,
@@ -115,6 +121,640 @@ export const workoutRepo = {
     return row ? mapWorkoutRow(row) : null;
   },
 
+  async getHydratedActiveWorkout(explicitWorkoutId?: string): Promise<HydratedActiveWorkout | null> {
+    const db = await getDatabase();
+    const workoutRow = explicitWorkoutId
+      ? await db.getFirstAsync<WorkoutRow>(
+          'SELECT * FROM workouts WHERE id = ? AND deleted_at IS NULL',
+          [explicitWorkoutId]
+        )
+      : await db.getFirstAsync<WorkoutRow>(
+          `SELECT * FROM workouts
+           WHERE is_completed = 0 AND deleted_at IS NULL
+           ORDER BY started_at DESC
+           LIMIT 1`
+        );
+
+    if (!workoutRow) return null;
+    const workout = mapWorkoutRow(workoutRow);
+
+    // Optional routine prescriptions (rest_seconds, target_rep_min, target_rep_max)
+    const routinePrescriptionByExercise = new Map<
+      string,
+      { rest_seconds: number | null; target_rep_min: number | null; target_rep_max: number | null }
+    >();
+
+    if (workout.routine_id) {
+      const routine = await routineRepo.getByIdWithExercises(workout.routine_id);
+      if (routine) {
+        for (const re of routine.exercises) {
+          if (!routinePrescriptionByExercise.has(re.exercise_id)) {
+            routinePrescriptionByExercise.set(re.exercise_id, {
+              rest_seconds: re.rest_seconds,
+              target_rep_min: re.target_rep_min,
+              target_rep_max: re.target_rep_max,
+            });
+          }
+        }
+      }
+    }
+
+    const weRows = await db.getAllAsync<JoinedWorkoutExerciseRow>(
+      `SELECT we.*,
+              e.name AS exercise_name,
+              e.muscle_group,
+              e.secondary_muscles,
+              e.equipment,
+              e.pinned_note,
+              e.default_rest_seconds,
+              e.target_rep_min AS ex_target_rep_min,
+              e.target_rep_max AS ex_target_rep_max
+       FROM workout_exercises we
+       INNER JOIN exercises e ON e.id = we.exercise_id
+       WHERE we.workout_id = ? AND we.deleted_at IS NULL
+       ORDER BY we.sort_order ASC`,
+      [workout.id]
+    );
+
+    const setRows = await db.getAllAsync<WorkoutSetRow>(
+      `SELECT ws.*
+       FROM workout_sets ws
+       INNER JOIN workout_exercises we ON we.id = ws.workout_exercise_id
+       WHERE we.workout_id = ?
+         AND we.deleted_at IS NULL
+         AND ws.deleted_at IS NULL
+       ORDER BY ws.set_order ASC`,
+      [workout.id]
+    );
+
+    const setsByWeId = new Map<string, WorkoutSet[]>();
+    for (const sr of setRows) {
+      const mapped = mapWorkoutSetRow(sr);
+      const bucket = setsByWeId.get(sr.workout_exercise_id);
+      if (bucket) {
+        bucket.push(mapped);
+      } else {
+        setsByWeId.set(sr.workout_exercise_id, [mapped]);
+      }
+    }
+
+    const blocks: ActiveWorkoutExerciseBlock[] = [];
+    for (const row of weRows) {
+      const rx = routinePrescriptionByExercise.get(row.exercise_id);
+      const restSeconds = rx?.rest_seconds ?? row.default_rest_seconds ?? 90;
+      const targetRepMin = rx?.target_rep_min ?? row.ex_target_rep_min;
+      const targetRepMax = rx?.target_rep_max ?? row.ex_target_rep_max;
+
+      const prevSets = await this.getLastCompletedSetsForExercise(row.exercise_id, workout.id);
+      const prevWorking = prevSets.filter((s) => s.set_type !== 'warmup' && s.is_completed);
+      const prevWarmup = prevSets.filter((s) => s.set_type === 'warmup' && s.is_completed);
+      const historicalPRs = await this.getHistoricalPRsForExercise(row.exercise_id, workout.id);
+
+      const hitRepTargetLastTime =
+        targetRepMax != null &&
+        prevWorking.length > 0 &&
+        prevWorking.every((s) => s.reps >= targetRepMax);
+
+      blocks.push({
+        id: row.id,
+        workout_id: row.workout_id,
+        exercise_id: row.exercise_id,
+        sort_order: row.sort_order,
+        superset_group_id: row.superset_group_id,
+        session_note: row.session_note ?? '',
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        deleted_at: row.deleted_at,
+        sync_status: row.sync_status,
+        exercise_name: row.exercise_name,
+        muscle_group: row.muscle_group,
+        secondary_muscles: safeJsonParse<MuscleGroup[]>(row.secondary_muscles, []),
+        equipment: row.equipment,
+        pinned_note: row.pinned_note ?? '',
+        rest_seconds: restSeconds,
+        target_rep_min: targetRepMin,
+        target_rep_max: targetRepMax,
+        sets: setsByWeId.get(row.id) ?? [],
+        previousWorkingSets: prevWorking,
+        previousWarmupSets: prevWarmup,
+        historicalPRs,
+        hitRepTargetLastTime,
+      });
+    }
+
+    return { workout, exercises: blocks };
+  },
+
+  async startWorkout(options?: {
+    routineId?: string | null;
+    name?: string;
+  }): Promise<HydratedActiveWorkout> {
+    const db = await getDatabase();
+    const workoutMeta = createSyncMetadata();
+    const startedAt = workoutMeta.created_at;
+
+    const routine =
+      options?.routineId ? await routineRepo.getByIdWithExercises(options.routineId) : null;
+
+    const workoutName =
+      options?.name?.trim() ||
+      routine?.name ||
+      STRINGS.activeWorkout.defaultEmptyName;
+
+    await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        `INSERT INTO workouts (
+          id, routine_id, name, started_at, finished_at, duration_seconds,
+          notes, is_completed, created_at, updated_at, deleted_at, sync_status
+        ) VALUES (?, ?, ?, ?, NULL, 0, '', 0, ?, ?, NULL, 'dirty')`,
+        [
+          workoutMeta.id,
+          routine?.id ?? null,
+          workoutName,
+          startedAt,
+          workoutMeta.created_at,
+          workoutMeta.updated_at,
+        ]
+      );
+
+      if (routine && routine.exercises.length > 0) {
+        const supersetRemap = new Map<string, string>();
+
+        for (let idx = 0; idx < routine.exercises.length; idx++) {
+          const re = routine.exercises[idx];
+          const weMeta = createSyncMetadata();
+
+          let mappedSuperset: string | null = null;
+          if (re.superset_group_id) {
+            const existing = supersetRemap.get(re.superset_group_id);
+            if (existing) {
+              mappedSuperset = existing;
+            } else {
+              const fresh = generateId();
+              supersetRemap.set(re.superset_group_id, fresh);
+              mappedSuperset = fresh;
+            }
+          }
+
+          await db.runAsync(
+            `INSERT INTO workout_exercises (
+              id, workout_id, exercise_id, sort_order, superset_group_id,
+              session_note, created_at, updated_at, deleted_at, sync_status
+            ) VALUES (?, ?, ?, ?, ?, '', ?, ?, NULL, 'dirty')`,
+            [
+              weMeta.id,
+              workoutMeta.id,
+              re.exercise_id,
+              idx,
+              mappedSuperset,
+              weMeta.created_at,
+              weMeta.updated_at,
+            ]
+          );
+
+          const count = Math.max(1, re.target_sets);
+          for (let sIdx = 0; sIdx < count; sIdx++) {
+            const setMeta = createSyncMetadata();
+            await db.runAsync(
+              `INSERT INTO workout_sets (
+                id, workout_exercise_id, set_order, set_type, weight_kg, reps, rir,
+                is_completed, completed_at, is_pr_weight, is_pr_1rm, is_pr_volume,
+                created_at, updated_at, deleted_at, sync_status
+              ) VALUES (?, ?, ?, 'normal', 0, 0, NULL, 0, NULL, 0, 0, 0, ?, ?, NULL, 'dirty')`,
+              [setMeta.id, weMeta.id, sIdx, setMeta.created_at, setMeta.updated_at]
+            );
+          }
+        }
+      }
+    });
+
+    const hydrated = await this.getHydratedActiveWorkout(workoutMeta.id);
+    if (!hydrated) {
+      throw new Error('Failed to hydrate newly started workout.');
+    }
+    return hydrated;
+  },
+
+  async updateWorkoutMeta(
+    workoutId: string,
+    patch: { name?: string; notes?: string }
+  ): Promise<void> {
+    const db = await getDatabase();
+    const row = await db.getFirstAsync<WorkoutRow>(
+      'SELECT * FROM workouts WHERE id = ? AND deleted_at IS NULL',
+      [workoutId]
+    );
+    if (!row) return;
+    const nextName = patch.name !== undefined ? patch.name : row.name;
+    const nextNotes = patch.notes !== undefined ? patch.notes : row.notes;
+    await db.runAsync(
+      `UPDATE workouts
+       SET name = ?, notes = ?, updated_at = ?, sync_status = 'dirty'
+       WHERE id = ?`,
+      [nextName, nextNotes, nowIso(), workoutId]
+    );
+  },
+
+  async addExercisesToWorkout(
+    workoutId: string,
+    exerciseIds: string[],
+    defaultSetsCount = 3
+  ): Promise<ActiveWorkoutExerciseBlock[]> {
+    const db = await getDatabase();
+    const maxOrderRow = await db.getFirstAsync<{ max_order: number | null }>(
+      'SELECT MAX(sort_order) AS max_order FROM workout_exercises WHERE workout_id = ? AND deleted_at IS NULL',
+      [workoutId]
+    );
+    let nextOrder = (maxOrderRow?.max_order ?? -1) + 1;
+    const insertedWeIds: string[] = [];
+
+    await db.withTransactionAsync(async () => {
+      for (const exerciseId of exerciseIds) {
+        const weMeta = createSyncMetadata();
+        insertedWeIds.push(weMeta.id);
+
+        await db.runAsync(
+          `INSERT INTO workout_exercises (
+            id, workout_id, exercise_id, sort_order, superset_group_id,
+            session_note, created_at, updated_at, deleted_at, sync_status
+          ) VALUES (?, ?, ?, ?, NULL, '', ?, ?, NULL, 'dirty')`,
+          [
+            weMeta.id,
+            workoutId,
+            exerciseId,
+            nextOrder++,
+            weMeta.created_at,
+            weMeta.updated_at,
+          ]
+        );
+
+        for (let sIdx = 0; sIdx < defaultSetsCount; sIdx++) {
+          const setMeta = createSyncMetadata();
+          await db.runAsync(
+            `INSERT INTO workout_sets (
+              id, workout_exercise_id, set_order, set_type, weight_kg, reps, rir,
+              is_completed, completed_at, is_pr_weight, is_pr_1rm, is_pr_volume,
+              created_at, updated_at, deleted_at, sync_status
+            ) VALUES (?, ?, ?, 'normal', 0, 0, NULL, 0, NULL, 0, 0, 0, ?, ?, NULL, 'dirty')`,
+            [setMeta.id, weMeta.id, sIdx, setMeta.created_at, setMeta.updated_at]
+          );
+        }
+      }
+    });
+
+    const hydrated = await this.getHydratedActiveWorkout(workoutId);
+    if (!hydrated) return [];
+    const idSet = new Set(insertedWeIds);
+    return hydrated.exercises.filter((b) => idSet.has(b.id));
+  },
+
+  async swapWorkoutExercise(
+    workoutId: string,
+    workoutExerciseId: string,
+    newExerciseId: string,
+    desiredSetCount = 3
+  ): Promise<ActiveWorkoutExerciseBlock | null> {
+    const db = await getDatabase();
+    const ts = nowIso();
+
+    await db.withTransactionAsync(async () => {
+      // Tombstone old sets on the swapped exercise
+      await db.runAsync(
+        `UPDATE workout_sets
+         SET deleted_at = ?, updated_at = ?, sync_status = 'dirty'
+         WHERE workout_exercise_id = ? AND deleted_at IS NULL`,
+        [ts, ts, workoutExerciseId]
+      );
+
+      // Update workout_exercises to point to new exercise (does NOT alter saved routine)
+      await db.runAsync(
+        `UPDATE workout_exercises
+         SET exercise_id = ?, session_note = '', updated_at = ?, sync_status = 'dirty'
+         WHERE id = ?`,
+        [newExerciseId, ts, workoutExerciseId]
+      );
+
+      // Create fresh blank sets for the replacement exercise
+      const count = Math.max(1, desiredSetCount);
+      for (let i = 0; i < count; i++) {
+        const setMeta = createSyncMetadata();
+        await db.runAsync(
+          `INSERT INTO workout_sets (
+            id, workout_exercise_id, set_order, set_type, weight_kg, reps, rir,
+            is_completed, completed_at, is_pr_weight, is_pr_1rm, is_pr_volume,
+            created_at, updated_at, deleted_at, sync_status
+          ) VALUES (?, ?, ?, 'normal', 0, 0, NULL, 0, NULL, 0, 0, 0, ?, ?, NULL, 'dirty')`,
+          [setMeta.id, workoutExerciseId, i, setMeta.created_at, setMeta.updated_at]
+        );
+      }
+    });
+
+    const hydrated = await this.getHydratedActiveWorkout(workoutId);
+    const block = hydrated?.exercises.find((e) => e.id === workoutExerciseId) ?? null;
+    return block ? { ...block, swappedTodayOnly: true } : null;
+  },
+
+  async removeWorkoutExercise(workoutExerciseId: string): Promise<void> {
+    const db = await getDatabase();
+    const ts = nowIso();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        `UPDATE workout_sets
+         SET deleted_at = ?, updated_at = ?, sync_status = 'dirty'
+         WHERE workout_exercise_id = ? AND deleted_at IS NULL`,
+        [ts, ts, workoutExerciseId]
+      );
+      await db.runAsync(
+        `UPDATE workout_exercises
+         SET deleted_at = ?, updated_at = ?, sync_status = 'dirty'
+         WHERE id = ?`,
+        [ts, ts, workoutExerciseId]
+      );
+    });
+  },
+
+  async syncExerciseOrderAndSupersets(
+    updates: Array<{ id: string; sort_order: number; superset_group_id: string | null }>
+  ): Promise<void> {
+    const db = await getDatabase();
+    const ts = nowIso();
+    await db.withTransactionAsync(async () => {
+      for (const u of updates) {
+        await db.runAsync(
+          `UPDATE workout_exercises
+           SET sort_order = ?, superset_group_id = ?, updated_at = ?, sync_status = 'dirty'
+           WHERE id = ?`,
+          [u.sort_order, u.superset_group_id, ts, u.id]
+        );
+      }
+    });
+  },
+
+  async updateSessionNote(workoutExerciseId: string, sessionNote: string): Promise<void> {
+    const db = await getDatabase();
+    await db.runAsync(
+      `UPDATE workout_exercises
+       SET session_note = ?, updated_at = ?, sync_status = 'dirty'
+       WHERE id = ?`,
+      [sessionNote, nowIso(), workoutExerciseId]
+    );
+  },
+
+  async addSetToExercise(
+    workoutExerciseId: string,
+    setOrder: number,
+    defaults?: { setType?: SetType; weightKg?: number; reps?: number }
+  ): Promise<WorkoutSet> {
+    const db = await getDatabase();
+    const meta = createSyncMetadata();
+    const setType = defaults?.setType ?? 'normal';
+    const weightKg = defaults?.weightKg ?? 0;
+    const reps = defaults?.reps ?? 0;
+
+    await db.runAsync(
+      `INSERT INTO workout_sets (
+        id, workout_exercise_id, set_order, set_type, weight_kg, reps, rir,
+        is_completed, completed_at, is_pr_weight, is_pr_1rm, is_pr_volume,
+        created_at, updated_at, deleted_at, sync_status
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, NULL, 0, 0, 0, ?, ?, NULL, 'dirty')`,
+      [meta.id, workoutExerciseId, setOrder, setType, weightKg, reps, meta.created_at, meta.updated_at]
+    );
+
+    return {
+      ...meta,
+      workout_exercise_id: workoutExerciseId,
+      set_order: setOrder,
+      set_type: setType,
+      weight_kg: weightKg,
+      reps,
+      rir: null,
+      is_completed: false,
+      completed_at: null,
+      is_pr_weight: false,
+      is_pr_1rm: false,
+      is_pr_volume: false,
+    };
+  },
+
+  async prependWarmupSets(
+    workoutExerciseId: string,
+    warmups: Array<{ weightKg: number; reps: number }>
+  ): Promise<WorkoutSet[]> {
+    const db = await getDatabase();
+    const ts = nowIso();
+
+    const existingRows = await db.getAllAsync<WorkoutSetRow>(
+      `SELECT * FROM workout_sets
+       WHERE workout_exercise_id = ? AND deleted_at IS NULL
+       ORDER BY set_order ASC`,
+      [workoutExerciseId]
+    );
+
+    const createdSets: WorkoutSet[] = [];
+
+    await db.withTransactionAsync(async () => {
+      for (let i = 0; i < warmups.length; i++) {
+        const meta = createSyncMetadata();
+        const w = warmups[i];
+        await db.runAsync(
+          `INSERT INTO workout_sets (
+            id, workout_exercise_id, set_order, set_type, weight_kg, reps, rir,
+            is_completed, completed_at, is_pr_weight, is_pr_1rm, is_pr_volume,
+            created_at, updated_at, deleted_at, sync_status
+          ) VALUES (?, ?, ?, 'warmup', ?, ?, NULL, 0, NULL, 0, 0, 0, ?, ?, NULL, 'dirty')`,
+          [meta.id, workoutExerciseId, i, w.weightKg, w.reps, meta.created_at, meta.updated_at]
+        );
+        createdSets.push({
+          ...meta,
+          workout_exercise_id: workoutExerciseId,
+          set_order: i,
+          set_type: 'warmup',
+          weight_kg: w.weightKg,
+          reps: w.reps,
+          rir: null,
+          is_completed: false,
+          completed_at: null,
+          is_pr_weight: false,
+          is_pr_1rm: false,
+          is_pr_volume: false,
+        });
+      }
+
+      const offset = warmups.length;
+      for (let idx = 0; idx < existingRows.length; idx++) {
+        await db.runAsync(
+          `UPDATE workout_sets
+           SET set_order = ?, updated_at = ?, sync_status = 'dirty'
+           WHERE id = ?`,
+          [offset + idx, ts, existingRows[idx].id]
+        );
+      }
+    });
+
+    const refreshed = await db.getAllAsync<WorkoutSetRow>(
+      `SELECT * FROM workout_sets
+       WHERE workout_exercise_id = ? AND deleted_at IS NULL
+       ORDER BY set_order ASC`,
+      [workoutExerciseId]
+    );
+    return refreshed.map(mapWorkoutSetRow);
+  },
+
+  async updateSet(
+    setId: string,
+    patch: Partial<{
+      set_order: number;
+      set_type: SetType;
+      weight_kg: number;
+      reps: number;
+      rir: number | null;
+      is_completed: boolean;
+      completed_at: string | null;
+      is_pr_weight: boolean;
+      is_pr_1rm: boolean;
+      is_pr_volume: boolean;
+    }>
+  ): Promise<void> {
+    const db = await getDatabase();
+    const row = await db.getFirstAsync<WorkoutSetRow>(
+      'SELECT * FROM workout_sets WHERE id = ? AND deleted_at IS NULL',
+      [setId]
+    );
+    if (!row) return;
+
+    await db.runAsync(
+      `UPDATE workout_sets
+       SET set_order = ?,
+           set_type = ?,
+           weight_kg = ?,
+           reps = ?,
+           rir = ?,
+           is_completed = ?,
+           completed_at = ?,
+           is_pr_weight = ?,
+           is_pr_1rm = ?,
+           is_pr_volume = ?,
+           updated_at = ?,
+           sync_status = 'dirty'
+       WHERE id = ?`,
+      [
+        patch.set_order ?? row.set_order,
+        patch.set_type ?? row.set_type,
+        patch.weight_kg ?? row.weight_kg,
+        patch.reps ?? row.reps,
+        patch.rir !== undefined ? patch.rir : row.rir,
+        patch.is_completed !== undefined ? (patch.is_completed ? 1 : 0) : row.is_completed,
+        patch.completed_at !== undefined ? patch.completed_at : row.completed_at,
+        patch.is_pr_weight !== undefined ? (patch.is_pr_weight ? 1 : 0) : row.is_pr_weight,
+        patch.is_pr_1rm !== undefined ? (patch.is_pr_1rm ? 1 : 0) : row.is_pr_1rm,
+        patch.is_pr_volume !== undefined ? (patch.is_pr_volume ? 1 : 0) : row.is_pr_volume,
+        nowIso(),
+        setId,
+      ]
+    );
+  },
+
+  async syncExerciseSetsPRFlags(
+    updates: Array<{
+      id: string;
+      is_pr_weight: boolean;
+      is_pr_1rm: boolean;
+      is_pr_volume: boolean;
+    }>
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    const db = await getDatabase();
+    const ts = nowIso();
+    await db.withTransactionAsync(async () => {
+      for (const u of updates) {
+        await db.runAsync(
+          `UPDATE workout_sets
+           SET is_pr_weight = ?, is_pr_1rm = ?, is_pr_volume = ?, updated_at = ?, sync_status = 'dirty'
+           WHERE id = ?`,
+          [u.is_pr_weight ? 1 : 0, u.is_pr_1rm ? 1 : 0, u.is_pr_volume ? 1 : 0, ts, u.id]
+        );
+      }
+    });
+  },
+
+  async deleteSetAndReindex(setId: string, workoutExerciseId: string): Promise<void> {
+    const db = await getDatabase();
+    const ts = nowIso();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        `UPDATE workout_sets
+         SET deleted_at = ?, updated_at = ?, sync_status = 'dirty'
+         WHERE id = ?`,
+        [ts, ts, setId]
+      );
+
+      const remaining = await db.getAllAsync<{ id: string }>(
+        `SELECT id FROM workout_sets
+         WHERE workout_exercise_id = ? AND deleted_at IS NULL
+         ORDER BY set_order ASC`,
+        [workoutExerciseId]
+      );
+
+      for (let i = 0; i < remaining.length; i++) {
+        await db.runAsync(
+          `UPDATE workout_sets
+           SET set_order = ?, updated_at = ?, sync_status = 'dirty'
+           WHERE id = ?`,
+          [i, ts, remaining[i].id]
+        );
+      }
+    });
+  },
+
+  async finishWorkout(
+    workoutId: string,
+    params: { durationSeconds: number; notes?: string }
+  ): Promise<void> {
+    const db = await getDatabase();
+    const ts = nowIso();
+
+    await db.withTransactionAsync(async () => {
+      // Tombstone uncompleted draft sets so historical queries remain clean
+      await db.runAsync(
+        `UPDATE workout_sets
+         SET deleted_at = ?, updated_at = ?, sync_status = 'dirty'
+         WHERE workout_exercise_id IN (
+           SELECT id FROM workout_exercises WHERE workout_id = ? AND deleted_at IS NULL
+         )
+         AND is_completed = 0
+         AND deleted_at IS NULL`,
+        [ts, ts, workoutId]
+      );
+
+      // Tombstone exercises that had zero completed sets
+      await db.runAsync(
+        `UPDATE workout_exercises
+         SET deleted_at = ?, updated_at = ?, sync_status = 'dirty'
+         WHERE workout_id = ?
+           AND deleted_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM workout_sets ws
+             WHERE ws.workout_exercise_id = workout_exercises.id
+               AND ws.is_completed = 1
+               AND ws.deleted_at IS NULL
+           )`,
+        [ts, ts, workoutId]
+      );
+
+      await db.runAsync(
+        `UPDATE workouts
+         SET is_completed = 1,
+             finished_at = ?,
+             duration_seconds = ?,
+             notes = COALESCE(?, notes),
+             updated_at = ?,
+             sync_status = 'dirty'
+         WHERE id = ?`,
+        [ts, Math.max(1, Math.floor(params.durationSeconds)), params.notes ?? null, ts, workoutId]
+      );
+    });
+  },
+
   async listCompletedWorkouts(limit = 50): Promise<Workout[]> {
     const db = await getDatabase();
     const rows = await db.getAllAsync<WorkoutRow>(
@@ -129,17 +769,49 @@ export const workoutRepo = {
 
   async listWorkoutExercises(workoutId: string): Promise<WorkoutExercise[]> {
     const db = await getDatabase();
-    const rows = await db.getAllAsync<WorkoutExerciseRow>(
+    const rows = await db.getAllAsync<{
+      id: string;
+      workout_id: string;
+      exercise_id: string;
+      sort_order: number;
+      superset_group_id: string | null;
+      session_note: string;
+      created_at: string;
+      updated_at: string;
+      deleted_at: string | null;
+      sync_status: SyncStatus;
+    }>(
       `SELECT * FROM workout_exercises
        WHERE workout_id = ? AND deleted_at IS NULL
        ORDER BY sort_order ASC`,
       [workoutId]
     );
-    return rows.map(mapWorkoutExerciseRow);
+    return rows.map((row) => ({
+      id: row.id,
+      workout_id: row.workout_id,
+      exercise_id: row.exercise_id,
+      sort_order: row.sort_order,
+      superset_group_id: row.superset_group_id,
+      session_note: row.session_note ?? '',
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      deleted_at: row.deleted_at,
+      sync_status: row.sync_status,
+    }));
   },
 
-  async getLastCompletedSetsForExercise(exerciseId: string): Promise<WorkoutSet[]> {
+  async getLastCompletedSetsForExercise(
+    exerciseId: string,
+    excludeWorkoutId?: string
+  ): Promise<WorkoutSet[]> {
     const db = await getDatabase();
+    const params: string[] = [exerciseId];
+    let excludeClause = '';
+    if (excludeWorkoutId) {
+      excludeClause = 'AND w.id != ?';
+      params.push(excludeWorkoutId);
+    }
+
     const latestSession = await db.getFirstAsync<{ workout_exercise_id: string }>(
       `SELECT we.id AS workout_exercise_id
        FROM workout_exercises we
@@ -148,9 +820,10 @@ export const workoutRepo = {
          AND we.deleted_at IS NULL
          AND w.is_completed = 1
          AND w.deleted_at IS NULL
+         ${excludeClause}
        ORDER BY COALESCE(w.finished_at, w.started_at) DESC
        LIMIT 1`,
-      [exerciseId]
+      params
     );
 
     if (!latestSession) return [];
@@ -170,7 +843,7 @@ export const workoutRepo = {
   async getHistoricalPRsForExercise(
     exerciseId: string,
     excludeWorkoutId?: string
-  ): Promise<{ maxWeightKg: number; max1RM: number; maxSetVolume: number }> {
+  ): Promise<HistoricalPRBaseline> {
     const db = await getDatabase();
     const params: Array<string> = [exerciseId];
     let excludeClause = '';

@@ -36,7 +36,7 @@ export type SetType = 'normal' | 'warmup' | 'drop' | 'failure';
 
 export type WeightUnit = 'kg' | 'lb';
 
-export type ThemeId = 'volta' | 'ember' | 'cobalt' | 'amethyst' | 'chalk' | 'matcha';
+export type ThemeId = 'volta' | 'ember' | 'cobalt' | 'crimson' | 'chalk' | 'matcha';
 
 export interface Exercise extends SyncMetadata {
   name: string;
@@ -161,6 +161,34 @@ export interface WorkoutSet extends SyncMetadata {
   is_pr_weight: boolean;
   is_pr_1rm: boolean;
   is_pr_volume: boolean;
+}
+
+export interface HistoricalPRBaseline {
+  maxWeightKg: number;
+  max1RM: number;
+  maxSetVolume: number;
+}
+
+export interface ActiveWorkoutExerciseBlock extends WorkoutExercise {
+  exercise_name: string;
+  muscle_group: MuscleGroup;
+  secondary_muscles: MuscleGroup[];
+  equipment: Equipment;
+  pinned_note: string;
+  rest_seconds: number;
+  target_rep_min: number | null;
+  target_rep_max: number | null;
+  sets: WorkoutSet[];
+  previousWorkingSets: WorkoutSet[];
+  previousWarmupSets: WorkoutSet[];
+  historicalPRs: HistoricalPRBaseline;
+  hitRepTargetLastTime: boolean;
+  swappedTodayOnly?: boolean;
+}
+
+export interface HydratedActiveWorkout {
+  workout: Workout;
+  exercises: ActiveWorkoutExerciseBlock[];
 }
 
 export interface BodyweightLog extends SyncMetadata {

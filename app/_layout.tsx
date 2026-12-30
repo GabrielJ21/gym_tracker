@@ -1,16 +1,25 @@
-import { Stack } from 'expo-router';
+import { Stack, router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { ConfirmDialog } from '../src/components/ui/ConfirmDialog';
+import { ActiveWorkoutMiniBar } from '../src/components/workout/ActiveWorkoutMiniBar';
+import { STRINGS } from '../src/constants/strings';
 import { getDatabase } from '../src/db/database';
+import { configureRestTimerNotifications } from '../src/services/restTimerNotifications';
 import { useSettingsStore } from '../src/store/useSettingsStore';
+import { useWorkoutStore } from '../src/store/useWorkoutStore';
 import { ThemeProvider, useTheme } from '../src/theme/ThemeContext';
 import { THEMES } from '../src/theme/tokens';
 
 function RootNavigationStack() {
   const { theme, tokens } = useTheme();
+  const session = useWorkoutStore((s) => s.session);
+  const pendingCrashResumePrompt = useWorkoutStore((s) => s.pendingCrashResumePrompt);
+  const acknowledgeResumePrompt = useWorkoutStore((s) => s.acknowledgeResumePrompt);
+  const discardWorkout = useWorkoutStore((s) => s.discardWorkout);
 
   return (
     <View style={[styles.flex, { backgroundColor: tokens.bg }]}>
@@ -52,6 +61,26 @@ function RootNavigationStack() {
           }}
         />
       </Stack>
+
+      {/* Persistent Spotify-Style Minimizable Active Workout Mini-Bar */}
+      <ActiveWorkoutMiniBar />
+
+      {/* Crash / Reopen Auto-Recovered Session Resume Prompt */}
+      <ConfirmDialog
+        visible={Boolean(pendingCrashResumePrompt && session)}
+        title={STRINGS.workoutHub.resumePromptTitle}
+        message={STRINGS.workoutHub.resumePromptBody(session?.workout.name ?? 'Workout')}
+        confirmLabel={STRINGS.workoutHub.resumeAction}
+        cancelLabel={STRINGS.workoutHub.discardAction}
+        dismissOnBackdrop={false}
+        onConfirm={() => {
+          acknowledgeResumePrompt();
+          router.push('/workout/active');
+        }}
+        onCancel={() => {
+          discardWorkout();
+        }}
+      />
     </View>
   );
 }
@@ -60,13 +89,16 @@ export default function RootLayout() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [isReady, setIsReady] = useState(false);
   const hydrateSettings = useSettingsStore((s) => s.hydrate);
+  const hydrateRecoveredWorkout = useWorkoutStore((s) => s.hydrateRecoveredWorkout);
 
   useEffect(() => {
     let mounted = true;
+    configureRestTimerNotifications();
     (async () => {
       try {
         await getDatabase();
         await hydrateSettings();
+        await hydrateRecoveredWorkout();
         if (mounted) {
           setIsReady(true);
         }
@@ -79,7 +111,7 @@ export default function RootLayout() {
     return () => {
       mounted = false;
     };
-  }, [hydrateSettings]);
+  }, [hydrateSettings, hydrateRecoveredWorkout]);
 
   const fallbackTokens = THEMES.volta.tokens;
 

@@ -10,15 +10,24 @@ import { ConfirmDialog } from '../../src/components/ui/ConfirmDialog';
 import { NumericText } from '../../src/components/ui/NumericText';
 import { STRINGS } from '../../src/constants/strings';
 import { routineRepo } from '../../src/db/repositories/routineRepo';
+import { useWorkoutStore } from '../../src/store/useWorkoutStore';
 import { useTheme } from '../../src/theme/ThemeContext';
 import type { RoutineSummary } from '../../src/types/models';
 
 export default function WorkoutHubScreen() {
   const { tokens } = useTheme();
+  const session = useWorkoutStore((s) => s.session);
+  const startNewWorkout = useWorkoutStore((s) => s.startNewWorkout);
+  const setMinimized = useWorkoutStore((s) => s.setMinimized);
+
   const [routines, setRoutines] = useState<RoutineSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingStarters, setLoadingStarters] = useState(false);
   const [routineToDelete, setRoutineToDelete] = useState<RoutineSummary | null>(null);
+  const [pendingStartRequest, setPendingStartRequest] = useState<{
+    routineId: string | null;
+    name?: string;
+  } | null>(null);
 
   const fetchRoutines = useCallback(async () => {
     try {
@@ -35,16 +44,44 @@ export default function WorkoutHubScreen() {
     }, [fetchRoutines])
   );
 
-  const handleStartEmptyWorkout = () => {
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+  // Also refresh routine "Last performed" dates whenever an active workout finishes
+  React.useEffect(() => {
+    if (!session) {
+      fetchRoutines();
+    }
+  }, [session, fetchRoutines]);
+
+  const launchOrConfirmStart = async (req: { routineId: string | null; name?: string }) => {
+    if (session) {
+      // If tapping the exact same active routine or empty workout, simply expand it
+      if (session.workout.routine_id === req.routineId) {
+        setMinimized(false);
+        router.push('/workout/active');
+        return;
+      }
+      setPendingStartRequest(req);
+      return;
+    }
+
+    await startNewWorkout(req);
     router.push('/workout/active');
   };
 
+  const handleStartEmptyWorkout = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    launchOrConfirmStart({ routineId: null });
+  };
+
   const handleStartRoutine = (routine: RoutineSummary) => {
-    router.push({
-      pathname: '/workout/active',
-      params: { routineId: routine.id, routineName: routine.name },
-    });
+    launchOrConfirmStart({ routineId: routine.id, name: routine.name });
+  };
+
+  const handleConfirmReplaceActive = async () => {
+    if (!pendingStartRequest) return;
+    const req = pendingStartRequest;
+    setPendingStartRequest(null);
+    await startNewWorkout(req);
+    router.push('/workout/active');
   };
 
   const handleLoadStarterRoutines = async () => {
@@ -75,7 +112,10 @@ export default function WorkoutHubScreen() {
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: tokens.bg }]} edges={['top']}>
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          session ? styles.scrollContentWithMiniBar : null,
+        ]}
         showsVerticalScrollIndicator={false}
       >
         {/* Top App Bar */}
@@ -126,7 +166,9 @@ export default function WorkoutHubScreen() {
           </View>
           <View style={styles.quickStartCopy}>
             <Text style={[styles.quickStartTitle, { color: tokens.textPrimary }]}>
-              {STRINGS.workoutHub.startEmptyWorkout}
+              {session && session.workout.routine_id === null
+                ? 'Resume Empty Workout'
+                : STRINGS.workoutHub.startEmptyWorkout}
             </Text>
             <Text style={[styles.quickStartSub, { color: tokens.textSecondary }]}>
               {STRINGS.workoutHub.startEmptySubtitle}
@@ -232,6 +274,16 @@ export default function WorkoutHubScreen() {
         onConfirm={handleConfirmDelete}
         onCancel={() => setRoutineToDelete(null)}
       />
+
+      <ConfirmDialog
+        visible={Boolean(pendingStartRequest)}
+        title={STRINGS.workoutHub.activeConflictTitle}
+        message={STRINGS.workoutHub.activeConflictBody(session?.workout.name ?? 'Workout')}
+        confirmLabel={STRINGS.workoutHub.discardAndStartNew}
+        destructive
+        onConfirm={handleConfirmReplaceActive}
+        onCancel={() => setPendingStartRequest(null)}
+      />
     </SafeAreaView>
   );
 }
@@ -244,6 +296,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingTop: 10,
     paddingBottom: 36,
+  },
+  scrollContentWithMiniBar: {
+    paddingBottom: 112,
   },
   headerRow: {
     flexDirection: 'row',

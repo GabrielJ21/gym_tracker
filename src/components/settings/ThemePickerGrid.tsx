@@ -32,7 +32,7 @@ interface ThemeSwatchCardProps {
 
 function ThemeSwatchCard({ item, isActive, outerBorder, onSelect }: ThemeSwatchCardProps) {
   const t = item.tokens;
-  const modeTag = item.id === 'amethyst' ? 'OLED' : item.isDark ? 'DARK' : 'LIGHT';
+  const modeTag = item.id === 'crimson' ? 'OLED' : item.isDark ? 'DARK' : 'LIGHT';
 
   return (
     <Pressable

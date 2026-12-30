@@ -4,9 +4,11 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Button } from '../../../src/components/ui/Button';
+import { ConfirmDialog } from '../../../src/components/ui/ConfirmDialog';
 import { NumericText } from '../../../src/components/ui/NumericText';
 import { STRINGS } from '../../../src/constants/strings';
 import { routineRepo } from '../../../src/db/repositories/routineRepo';
+import { useWorkoutStore } from '../../../src/store/useWorkoutStore';
 import { useTheme } from '../../../src/theme/ThemeContext';
 import type { RoutineWithExercises } from '../../../src/types/models';
 import { formatRelativeDate, formatRepRange, formatRestDuration } from '../../../src/utils/format';
@@ -14,9 +16,13 @@ import { formatRelativeDate, formatRepRange, formatRestDuration } from '../../..
 export default function RoutinePreviewScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const { tokens } = useTheme();
+  const session = useWorkoutStore((s) => s.session);
+  const startNewWorkout = useWorkoutStore((s) => s.startNewWorkout);
+  const setMinimized = useWorkoutStore((s) => s.setMinimized);
 
   const [routine, setRoutine] = useState<RoutineWithExercises | null>(null);
   const [loading, setLoading] = useState(true);
+  const [conflictOpen, setConflictOpen] = useState(false);
 
   useFocusEffect(
     useCallback(() => {
@@ -251,18 +257,43 @@ export default function RoutinePreviewScreen() {
             ]}
           >
             <Button
-              label={`${STRINGS.workoutHub.startRoutine} Workout`}
-              onPress={() =>
-                router.push({
-                  pathname: '/workout/active',
-                  params: { routineId: routine.id, routineName: routine.name },
-                })
+              label={
+                session && session.workout.routine_id === routine.id
+                  ? 'Resume Workout'
+                  : `${STRINGS.workoutHub.startRoutine} Workout`
               }
+              onPress={async () => {
+                if (session) {
+                  if (session.workout.routine_id === routine.id) {
+                    setMinimized(false);
+                    router.push('/workout/active');
+                    return;
+                  }
+                  setConflictOpen(true);
+                  return;
+                }
+                await startNewWorkout({ routineId: routine.id, name: routine.name });
+                router.push('/workout/active');
+              }}
               icon={<Play size={16} color={tokens.accentText} fill={tokens.accentText} />}
               fullWidth
               size="lg"
             />
           </View>
+
+          <ConfirmDialog
+            visible={conflictOpen}
+            title={STRINGS.workoutHub.activeConflictTitle}
+            message={STRINGS.workoutHub.activeConflictBody(session?.workout.name ?? 'Workout')}
+            confirmLabel={STRINGS.workoutHub.discardAndStartNew}
+            destructive
+            onConfirm={async () => {
+              setConflictOpen(false);
+              await startNewWorkout({ routineId: routine.id, name: routine.name });
+              router.push('/workout/active');
+            }}
+            onCancel={() => setConflictOpen(false)}
+          />
         </>
       )}
     </SafeAreaView>
