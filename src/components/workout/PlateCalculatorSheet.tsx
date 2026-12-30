@@ -55,6 +55,15 @@ export function PlateCalculatorSheet({
 
   const stepDisplay = unit === 'kg' ? 2.5 : 5;
 
+  const barChoicesKg = useMemo(() => {
+    const customDefault = settings.default_bar_weight_kg;
+    const matchesPreset = BAR_PRESETS_KG.some((p) => Math.abs(p - customDefault) < 0.1);
+    if (matchesPreset) {
+      return [...BAR_PRESETS_KG];
+    }
+    return [customDefault, ...BAR_PRESETS_KG];
+  }, [settings.default_bar_weight_kg]);
+
   const bumpWeight = (deltaDisplay: number) => {
     Haptics.selectionAsync().catch(() => {});
     const cur = Number(weightInput) || 0;
@@ -174,7 +183,7 @@ export function PlateCalculatorSheet({
             {STRINGS.activeWorkout.plateCalcBarWeight}
           </Text>
           <View style={styles.barPillsRow}>
-            {BAR_PRESETS_KG.map((bKg) => {
+            {barChoicesKg.map((bKg) => {
               const selected = Math.abs(barWeightKg - bKg) < 0.1;
               return (
                 <Pressable

@@ -54,6 +54,13 @@ function RootNavigationStack() {
           }}
         />
         <Stack.Screen
+          name="history/[id]"
+          options={{
+            presentation: 'card',
+            animation: 'slide_from_right',
+          }}
+        />
+        <Stack.Screen
           name="workout/active"
           options={{
             presentation: 'fullScreenModal',

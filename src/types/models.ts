@@ -176,6 +176,7 @@ export interface ActiveWorkoutExerciseBlock extends WorkoutExercise {
   equipment: Equipment;
   pinned_note: string;
   rest_seconds: number;
+  has_custom_rest?: boolean;
   target_rep_min: number | null;
   target_rep_max: number | null;
   sets: WorkoutSet[];
@@ -189,6 +190,79 @@ export interface ActiveWorkoutExerciseBlock extends WorkoutExercise {
 export interface HydratedActiveWorkout {
   workout: Workout;
   exercises: ActiveWorkoutExerciseBlock[];
+}
+
+export interface CompletedWorkoutSummary extends Workout {
+  working_set_count: number;
+  total_volume_kg: number;
+  pr_count: number;
+  exercise_names: string[];
+  muscle_groups: MuscleGroup[];
+}
+
+export interface HeatmapDayCell {
+  dateKey: string; // YYYY-MM-DD local
+  workoutCount: number;
+  workingSetsCount: number;
+  intensity: 0 | 1 | 2 | 3 | 4;
+  isToday: boolean;
+  isFuture: boolean;
+  isOutsideYear?: boolean;
+}
+
+export interface YearlyConsistencyHeatmapData {
+  year: number;
+  availableYears: number[];
+  weeksGrid: HeatmapDayCell[][];
+  totalWorkouts: number;
+  totalWorkingSets: number;
+  thisWeekWorkouts: number;
+  currentWeekIndex: number;
+}
+
+export interface WeeklyMuscleSetStat {
+  muscleGroup: MuscleGroup;
+  workingSets: number;
+}
+
+export interface AnalyticsExerciseOption {
+  id: string;
+  name: string;
+  muscle_group: MuscleGroup;
+  equipment: Equipment;
+  session_count: number;
+  last_performed_at: string | null;
+}
+
+export interface ExerciseSessionPoint {
+  workoutId: string;
+  workoutName: string;
+  dateIso: string;
+  dateKey: string;
+  best1RMKg: number;
+  heaviestWeightKg: number;
+  topSetReps: number;
+  sessionVolumeKg: number;
+  workingSets: Array<{
+    id: string;
+    set_order: number;
+    set_type: SetType;
+    weight_kg: number;
+    reps: number;
+    rir: number | null;
+    is_pr_weight: boolean;
+    is_pr_1rm: boolean;
+    is_pr_volume: boolean;
+  }>;
+}
+
+export interface ExerciseAnalyticsData {
+  exerciseId: string;
+  allTimeBestWeightKg: number;
+  allTimeBestWeightReps: number;
+  allTimeBest1RMKg: number;
+  allTimeBestSessionVolumeKg: number;
+  pointsChronological: ExerciseSessionPoint[]; // ASC for charts
 }
 
 export interface BodyweightLog extends SyncMetadata {

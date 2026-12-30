@@ -4,6 +4,7 @@ import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-
 import { EQUIPMENT_TYPES, MUSCLE_GROUPS } from '../../constants/config';
 import { STRINGS } from '../../constants/strings';
 import { exerciseRepo } from '../../db/repositories/exerciseRepo';
+import { useSettingsStore } from '../../store/useSettingsStore';
 import { useTheme } from '../../theme/ThemeContext';
 import type { Equipment, Exercise, MuscleGroup } from '../../types/models';
 import { formatRestDuration } from '../../utils/format';
@@ -29,12 +30,15 @@ export function CreateExerciseModal({
   onSaved,
 }: CreateExerciseModalProps) {
   const { tokens } = useTheme();
+  const globalDefaultRest = useSettingsStore((s) => s.settings.default_rest_seconds);
 
   const [name, setName] = useState('');
   const [muscleGroup, setMuscleGroup] = useState<MuscleGroup>('Chest');
   const [secondaryMuscles, setSecondaryMuscles] = useState<MuscleGroup[]>([]);
   const [equipment, setEquipment] = useState<Equipment>('Barbell');
-  const [restSeconds, setRestSeconds] = useState<number>(90);
+  const [restSeconds, setRestSeconds] = useState<number>(
+    globalDefaultRest > 0 ? globalDefaultRest : 90
+  );
   const [pinnedNote, setPinnedNote] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -53,11 +57,11 @@ export function CreateExerciseModal({
       setMuscleGroup('Chest');
       setSecondaryMuscles([]);
       setEquipment('Barbell');
-      setRestSeconds(90);
+      setRestSeconds(globalDefaultRest > 0 ? globalDefaultRest : 90);
       setPinnedNote('');
     }
     setErrorMsg(null);
-  }, [visible, initialName, editingExercise]);
+  }, [visible, initialName, editingExercise, globalDefaultRest]);
 
   const toggleSecondaryMuscle = (m: MuscleGroup) => {
     if (m === muscleGroup) return;

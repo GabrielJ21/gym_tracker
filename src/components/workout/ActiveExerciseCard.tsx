@@ -76,6 +76,13 @@ export function ActiveExerciseCard({
     block.equipment === 'EZ Bar' ||
     block.equipment === 'Machine';
 
+  const effectiveRestSeconds =
+    settings.default_rest_seconds <= 0
+      ? 0
+      : block.has_custom_rest
+        ? block.rest_seconds
+        : settings.default_rest_seconds;
+
   // Compute primary working weight hint (first working set's entered weight or ghost weight)
   const firstWorkingSet = block.sets.find((s) => s.set_type !== 'warmup');
   const firstGhostWorking = block.previousWorkingSets[0];
@@ -195,7 +202,7 @@ export function ActiveExerciseCard({
               ) : null}
               <Text style={[styles.subMetaText, { color: tokens.textMuted }]}>•</Text>
               <NumericText style={[styles.subMetaText, { color: tokens.textMuted }]}>
-                {formatRestDuration(block.rest_seconds)}
+                {formatRestDuration(effectiveRestSeconds)}
               </NumericText>
             </View>
           </View>

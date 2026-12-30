@@ -130,6 +130,8 @@ interface ActiveWorkoutStoreState {
   hydrateRecoveredWorkout: () => Promise<void>;
   acknowledgeResumePrompt: () => void;
   startNewWorkout: (options?: { routineId?: string | null; name?: string }) => Promise<void>;
+  repeatPastWorkout: (sourceWorkoutId: string) => Promise<void>;
+  resetStoreForRestore: () => Promise<void>;
   setMinimized: (minimized: boolean) => void;
 
   updateWorkoutName: (name: string) => Promise<void>;
@@ -170,6 +172,7 @@ interface ActiveWorkoutStoreState {
   startRestTimer: (durationSeconds: number, exerciseName?: string | null) => Promise<void>;
   adjustRestTimer: (deltaSeconds: number) => Promise<void>;
   skipRestTimer: () => Promise<void>;
+  rescheduleActiveRestNotification: () => Promise<void>;
   reconcileRestTimer: () => Promise<void>;
 
   hasTemplateChanges: () => Promise<boolean>;
@@ -220,6 +223,33 @@ export const useWorkoutStore = create<ActiveWorkoutStoreState>((set, get) => ({
     set({
       session: fresh,
       isMinimized: false,
+      pendingCrashResumePrompt: false,
+      restTimer: INITIAL_REST_TIMER,
+    });
+  },
+
+  repeatPastWorkout: async (sourceWorkoutId) => {
+    const existing = get().session;
+    if (existing) {
+      await cancelRestEndNotification(get().restTimer.notificationId);
+      await workoutRepo.softDeleteWorkout(existing.workout.id);
+    }
+
+    const fresh = await workoutRepo.repeatWorkoutAsNew(sourceWorkoutId);
+    set({
+      session: fresh,
+      isMinimized: false,
+      pendingCrashResumePrompt: false,
+      restTimer: INITIAL_REST_TIMER,
+    });
+  },
+
+  resetStoreForRestore: async () => {
+    await cancelRestEndNotification(get().restTimer.notificationId);
+    const recovered = await workoutRepo.getHydratedActiveWorkout();
+    set({
+      session: recovered,
+      isMinimized: Boolean(recovered),
       pendingCrashResumePrompt: false,
       restTimer: INITIAL_REST_TIMER,
     });
@@ -594,14 +624,17 @@ export const useWorkoutStore = create<ActiveWorkoutStoreState>((set, get) => ({
       },
     });
 
-    if (willComplete) {
-      if (prs.length > 0) {
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    const currentSettings = useSettingsStore.getState().settings;
+    if (currentSettings.timer_haptics_enabled) {
+      if (willComplete) {
+        if (prs.length > 0) {
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        } else {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+        }
       } else {
-        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+        Haptics.selectionAsync().catch(() => {});
       }
-    } else {
-      Haptics.selectionAsync().catch(() => {});
     }
 
     await workoutRepo.updateSet(setId, {
@@ -620,8 +653,15 @@ export const useWorkoutStore = create<ActiveWorkoutStoreState>((set, get) => ({
       await workoutRepo.syncExerciseSetsPRFlags(otherFlagChanges);
     }
 
-    if (willComplete && block.rest_seconds > 0) {
-      await get().startRestTimer(block.rest_seconds, block.exercise_name);
+    const effectiveRestSeconds =
+      currentSettings.default_rest_seconds <= 0
+        ? 0
+        : block.has_custom_rest
+          ? block.rest_seconds
+          : currentSettings.default_rest_seconds;
+
+    if (willComplete && effectiveRestSeconds > 0) {
+      await get().startRestTimer(effectiveRestSeconds, block.exercise_name);
     }
 
     return { completed: willComplete, prs };
@@ -667,7 +707,9 @@ export const useWorkoutStore = create<ActiveWorkoutStoreState>((set, get) => ({
     const current = get().restTimer;
     if (!current.endTimestamp) return;
 
-    Haptics.selectionAsync().catch(() => {});
+    if (useSettingsStore.getState().settings.timer_haptics_enabled) {
+      Haptics.selectionAsync().catch(() => {});
+    }
 
     if (current.notificationId) {
       cancelRestEndNotification(current.notificationId).catch(() => {});
@@ -713,11 +755,38 @@ export const useWorkoutStore = create<ActiveWorkoutStoreState>((set, get) => ({
 
   skipRestTimer: async () => {
     const current = get().restTimer;
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    if (useSettingsStore.getState().settings.timer_haptics_enabled) {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    }
     if (current.notificationId) {
       cancelRestEndNotification(current.notificationId).catch(() => {});
     }
     set({ restTimer: INITIAL_REST_TIMER });
+  },
+
+  rescheduleActiveRestNotification: async () => {
+    const current = get().restTimer;
+    if (!current.endTimestamp || current.endTimestamp <= Date.now() + 800) {
+      return;
+    }
+    if (current.notificationId) {
+      await cancelRestEndNotification(current.notificationId);
+    }
+    const targetEnd = current.endTimestamp;
+    const notifId = await scheduleRestEndNotification({
+      endTimestamp: targetEnd,
+      exerciseName: current.exerciseName,
+    });
+    if (get().restTimer.endTimestamp === targetEnd) {
+      set((state) => ({
+        restTimer: {
+          ...state.restTimer,
+          notificationId: notifId,
+        },
+      }));
+    } else if (notifId) {
+      cancelRestEndNotification(notifId).catch(() => {});
+    }
   },
 
   reconcileRestTimer: async () => {
@@ -730,11 +799,12 @@ export const useWorkoutStore = create<ActiveWorkoutStoreState>((set, get) => ({
     }
 
     if (Date.now() >= current.endTimestamp) {
-      const hapticsOn = useSettingsStore.getState().settings.timer_haptics_enabled;
+      const { timer_haptics_enabled: hapticsOn, timer_sound_enabled: soundOn } =
+        useSettingsStore.getState().settings;
       if (hapticsOn) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       }
-      if (current.notificationId) {
+      if (current.notificationId && !soundOn) {
         cancelRestEndNotification(current.notificationId).catch(() => {});
       }
       set({

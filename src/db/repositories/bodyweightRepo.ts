@@ -1,4 +1,5 @@
 import type { BodyweightLog, SyncStatus } from '../../types/models';
+import { toLocalDateKey } from '../../utils/color';
 import { getDatabase } from '../database';
 import { createSyncMetadata, nowIso } from './base';
 
@@ -26,6 +27,20 @@ function mapBodyweightRow(row: BodyweightRow): BodyweightLog {
   };
 }
 
+export interface BodyweightTrendPoint {
+  id: string;
+  logged_date: string;
+  weight_kg: number;
+  moving_avg_7d_kg: number;
+  note: string | null;
+}
+
+function parseLocalDate(ymd: string): number {
+  const [y, m, d] = ymd.split('-').map(Number);
+  if (!y || !m || !d) return 0;
+  return new Date(y, m - 1, d).getTime();
+}
+
 export const bodyweightRepo = {
   async listLogs(limit = 180): Promise<BodyweightLog[]> {
     const db = await getDatabase();
@@ -39,15 +54,50 @@ export const bodyweightRepo = {
     return rows.map(mapBodyweightRow);
   },
 
-  async addLog(loggedDate: string, weightKg: number, note?: string | null): Promise<BodyweightLog> {
+  /**
+   * Upserts a daily bodyweight entry for `loggedDate` (YYYY-MM-DD), keeping one
+   * clean canonical daily datapoint per calendar day for trend & 7-day moving average accuracy.
+   */
+  async addOrUpdateDailyLog(
+    loggedDate: string,
+    weightKg: number,
+    note?: string | null
+  ): Promise<BodyweightLog> {
     const db = await getDatabase();
+    const cleanDate = loggedDate.trim() || toLocalDateKey(new Date());
+    const cleanNote = note?.trim() || null;
+
+    const existing = await db.getFirstAsync<BodyweightRow>(
+      `SELECT * FROM bodyweight_logs
+       WHERE logged_date = ? AND deleted_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [cleanDate]
+    );
+
+    if (existing) {
+      const ts = nowIso();
+      await db.runAsync(
+        `UPDATE bodyweight_logs
+         SET weight_kg = ?, note = ?, updated_at = ?, sync_status = 'dirty'
+         WHERE id = ?`,
+        [weightKg, cleanNote, ts, existing.id]
+      );
+      const updated = await db.getFirstAsync<BodyweightRow>(
+        'SELECT * FROM bodyweight_logs WHERE id = ?',
+        [existing.id]
+      );
+      if (!updated) throw new Error('Failed to read updated bodyweight log.');
+      return mapBodyweightRow(updated);
+    }
+
     const meta = createSyncMetadata();
     await db.runAsync(
       `INSERT INTO bodyweight_logs (
         id, logged_date, weight_kg, note,
         created_at, updated_at, deleted_at, sync_status
       ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'dirty')`,
-      [meta.id, loggedDate, weightKg, note?.trim() || null, meta.created_at, meta.updated_at]
+      [meta.id, cleanDate, weightKg, cleanNote, meta.created_at, meta.updated_at]
     );
 
     const inserted = await db.getFirstAsync<BodyweightRow>(
@@ -58,6 +108,48 @@ export const bodyweightRepo = {
       throw new Error('Failed to read inserted bodyweight log.');
     }
     return mapBodyweightRow(inserted);
+  },
+
+  async getTrendWithMovingAverage(limit = 90): Promise<BodyweightTrendPoint[]> {
+    const logsDesc = await this.listLogs(limit);
+    if (logsDesc.length === 0) return [];
+
+    // Deduplicate by logged_date just in case imported data has multiple same-day logs
+    const byDate = new Map<string, BodyweightLog>();
+    for (const log of logsDesc) {
+      if (!byDate.has(log.logged_date)) {
+        byDate.set(log.logged_date, log);
+      }
+    }
+
+    const asc = Array.from(byDate.values()).sort((a, b) =>
+      a.logged_date.localeCompare(b.logged_date)
+    );
+
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    return asc.map((entry, idx) => {
+      const targetDayMs = parseLocalDate(entry.logged_date);
+      let sum = 0;
+      let count = 0;
+      for (let j = idx; j >= 0; j--) {
+        const candidateMs = parseLocalDate(asc[j].logged_date);
+        if (targetDayMs - candidateMs <= 6 * DAY_MS + 1000) {
+          sum += asc[j].weight_kg;
+          count++;
+        } else {
+          break;
+        }
+      }
+      const avg = count > 0 ? Math.round((sum / count) * 100) / 100 : entry.weight_kg;
+      return {
+        id: entry.id,
+        logged_date: entry.logged_date,
+        weight_kg: entry.weight_kg,
+        moving_avg_7d_kg: avg,
+        note: entry.note,
+      };
+    });
   },
 
   async softDeleteLog(id: string): Promise<void> {

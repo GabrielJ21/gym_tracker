@@ -3,9 +3,14 @@ import { AppState, Platform } from 'react-native';
 import { APP_CONFIG } from '../constants/config';
 import { useSettingsStore } from '../store/useSettingsStore';
 
-const REST_TIMER_CHANNEL_ID = 'ironpulse-rest-timer';
 let handlerConfigured = false;
-let channelConfigured = false;
+const configuredChannels = new Set<string>();
+
+function getAndroidChannelId(soundEnabled: boolean, hapticsEnabled: boolean): string {
+  const s = soundEnabled ? 'sound' : 'silent';
+  const v = hapticsEnabled ? 'vib' : 'novib';
+  return `ironpulse-rest-${s}-${v}`;
+}
 
 export function configureRestTimerNotifications(): void {
   if (Platform.OS === 'web' || handlerConfigured) return;
@@ -25,21 +30,28 @@ export function configureRestTimerNotifications(): void {
   });
 }
 
-async function ensureAndroidChannel(): Promise<void> {
-  if (Platform.OS !== 'android' || channelConfigured) return;
-  channelConfigured = true;
+async function ensureAndroidChannel(
+  soundEnabled: boolean,
+  hapticsEnabled: boolean
+): Promise<string> {
+  const channelId = getAndroidChannelId(soundEnabled, hapticsEnabled);
+  if (Platform.OS !== 'android' || configuredChannels.has(channelId)) {
+    return channelId;
+  }
+  configuredChannels.add(channelId);
   try {
-    await Notifications.setNotificationChannelAsync(REST_TIMER_CHANNEL_ID, {
-      name: 'Rest Timer Alerts',
+    await Notifications.setNotificationChannelAsync(channelId, {
+      name: soundEnabled ? 'Rest Timer Alerts' : 'Rest Timer Silent Alerts',
       importance: Notifications.AndroidImportance.HIGH,
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
-      enableVibrate: true,
-      vibrationPattern: [0, 250, 150, 250],
-      sound: 'default',
+      enableVibrate: hapticsEnabled,
+      vibrationPattern: hapticsEnabled ? [0, 250, 150, 250] : undefined,
+      sound: soundEnabled ? 'default' : null,
     });
   } catch {
     // Ignore channel setup errors on unsupported environments
   }
+  return channelId;
 }
 
 async function ensurePermissions(): Promise<boolean> {
@@ -66,9 +78,9 @@ export async function scheduleRestEndNotification(params: {
   const hasPermission = await ensurePermissions();
   if (!hasPermission) return null;
 
-  await ensureAndroidChannel();
-
-  const soundEnabled = useSettingsStore.getState().settings.timer_sound_enabled;
+  const { timer_sound_enabled: soundEnabled, timer_haptics_enabled: hapticsEnabled } =
+    useSettingsStore.getState().settings;
+  const channelId = await ensureAndroidChannel(soundEnabled, hapticsEnabled);
 
   try {
     const id = await Notifications.scheduleNotificationAsync({
@@ -82,7 +94,7 @@ export async function scheduleRestEndNotification(params: {
       trigger: {
         type: Notifications.SchedulableTriggerInputTypes.DATE,
         date: new Date(params.endTimestamp),
-        channelId: Platform.OS === 'android' ? REST_TIMER_CHANNEL_ID : undefined,
+        channelId: Platform.OS === 'android' ? channelId : undefined,
       },
     });
     return id;

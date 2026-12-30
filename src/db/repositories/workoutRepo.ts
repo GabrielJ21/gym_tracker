@@ -1,6 +1,7 @@
 import { STRINGS } from '../../constants/strings';
 import type {
   ActiveWorkoutExerciseBlock,
+  CompletedWorkoutSummary,
   Equipment,
   HistoricalPRBaseline,
   HydratedActiveWorkout,
@@ -15,6 +16,7 @@ import { computeEpley1RM } from '../../utils/format';
 import { getDatabase } from '../database';
 import { createSyncMetadata, generateId, nowIso, safeJsonParse } from './base';
 import { routineRepo } from './routineRepo';
+import { settingsRepo } from './settingsRepo';
 
 interface WorkoutRow {
   id: string;
@@ -47,7 +49,10 @@ interface JoinedWorkoutExerciseRow {
   secondary_muscles: string;
   equipment: Equipment;
   pinned_note: string;
+  is_custom: number;
   default_rest_seconds: number;
+  ex_created_at: string;
+  ex_updated_at: string;
   ex_target_rep_min: number | null;
   ex_target_rep_max: number | null;
 }
@@ -137,6 +142,7 @@ export const workoutRepo = {
 
     if (!workoutRow) return null;
     const workout = mapWorkoutRow(workoutRow);
+    const appSettings = await settingsRepo.getSettings();
 
     // Optional routine prescriptions (rest_seconds, target_rep_min, target_rep_max)
     const routinePrescriptionByExercise = new Map<
@@ -166,7 +172,10 @@ export const workoutRepo = {
               e.secondary_muscles,
               e.equipment,
               e.pinned_note,
+              e.is_custom,
               e.default_rest_seconds,
+              e.created_at AS ex_created_at,
+              e.updated_at AS ex_updated_at,
               e.target_rep_min AS ex_target_rep_min,
               e.target_rep_max AS ex_target_rep_max
        FROM workout_exercises we
@@ -201,7 +210,13 @@ export const workoutRepo = {
     const blocks: ActiveWorkoutExerciseBlock[] = [];
     for (const row of weRows) {
       const rx = routinePrescriptionByExercise.get(row.exercise_id);
-      const restSeconds = rx?.rest_seconds ?? row.default_rest_seconds ?? 90;
+      const hasCustomRest =
+        rx?.rest_seconds != null ||
+        row.is_custom === 1 ||
+        row.ex_updated_at !== row.ex_created_at;
+      const restSeconds =
+        rx?.rest_seconds ??
+        (hasCustomRest ? row.default_rest_seconds : appSettings.default_rest_seconds);
       const targetRepMin = rx?.target_rep_min ?? row.ex_target_rep_min;
       const targetRepMax = rx?.target_rep_max ?? row.ex_target_rep_max;
 
@@ -232,6 +247,7 @@ export const workoutRepo = {
         equipment: row.equipment,
         pinned_note: row.pinned_note ?? '',
         rest_seconds: restSeconds,
+        has_custom_rest: hasCustomRest,
         target_rep_min: targetRepMin,
         target_rep_max: targetRepMax,
         sets: setsByWeId.get(row.id) ?? [],
@@ -765,6 +781,245 @@ export const workoutRepo = {
       [limit]
     );
     return rows.map(mapWorkoutRow);
+  },
+
+  async listCompletedWorkoutSummaries(limit = 100): Promise<CompletedWorkoutSummary[]> {
+    const db = await getDatabase();
+    const wRows = await db.getAllAsync<
+      WorkoutRow & {
+        working_set_count: number;
+        total_volume_kg: number;
+        pr_count: number;
+      }
+    >(
+      `SELECT w.*,
+              COALESCE((
+                SELECT COUNT(*)
+                FROM workout_sets ws
+                INNER JOIN workout_exercises we ON we.id = ws.workout_exercise_id
+                WHERE we.workout_id = w.id
+                  AND we.deleted_at IS NULL
+                  AND ws.deleted_at IS NULL
+                  AND ws.is_completed = 1
+                  AND ws.set_type != 'warmup'
+              ), 0) AS working_set_count,
+              COALESCE((
+                SELECT SUM(ws.weight_kg * ws.reps)
+                FROM workout_sets ws
+                INNER JOIN workout_exercises we ON we.id = ws.workout_exercise_id
+                WHERE we.workout_id = w.id
+                  AND we.deleted_at IS NULL
+                  AND ws.deleted_at IS NULL
+                  AND ws.is_completed = 1
+                  AND ws.set_type != 'warmup'
+              ), 0) AS total_volume_kg,
+              COALESCE((
+                SELECT COUNT(*)
+                FROM workout_sets ws
+                INNER JOIN workout_exercises we ON we.id = ws.workout_exercise_id
+                WHERE we.workout_id = w.id
+                  AND we.deleted_at IS NULL
+                  AND ws.deleted_at IS NULL
+                  AND ws.is_completed = 1
+                  AND (ws.is_pr_weight = 1 OR ws.is_pr_1rm = 1 OR ws.is_pr_volume = 1)
+              ), 0) AS pr_count
+       FROM workouts w
+       WHERE w.is_completed = 1 AND w.deleted_at IS NULL
+       ORDER BY COALESCE(w.finished_at, w.started_at) DESC
+       LIMIT ?`,
+      [limit]
+    );
+
+    if (wRows.length === 0) return [];
+
+    const exRows = await db.getAllAsync<{
+      workout_id: string;
+      exercise_name: string;
+      muscle_group: MuscleGroup;
+    }>(
+      `SELECT we.workout_id,
+              e.name AS exercise_name,
+              e.muscle_group
+       FROM workout_exercises we
+       INNER JOIN exercises e ON e.id = we.exercise_id
+       INNER JOIN workouts w ON w.id = we.workout_id
+       WHERE w.is_completed = 1
+         AND w.deleted_at IS NULL
+         AND we.deleted_at IS NULL
+       ORDER BY we.sort_order ASC`
+    );
+
+    const metaByWorkout = new Map<
+      string,
+      { names: string[]; muscles: Set<MuscleGroup> }
+    >();
+
+    for (const er of exRows) {
+      let bucket = metaByWorkout.get(er.workout_id);
+      if (!bucket) {
+        bucket = { names: [], muscles: new Set<MuscleGroup>() };
+        metaByWorkout.set(er.workout_id, bucket);
+      }
+      bucket.names.push(er.exercise_name);
+      bucket.muscles.add(er.muscle_group);
+    }
+
+    return wRows.map((row) => {
+      const m = metaByWorkout.get(row.id);
+      return {
+        ...mapWorkoutRow(row),
+        working_set_count: row.working_set_count ?? 0,
+        total_volume_kg: Math.round((row.total_volume_kg ?? 0) * 100) / 100,
+        pr_count: row.pr_count ?? 0,
+        exercise_names: m?.names ?? [],
+        muscle_groups: m ? Array.from(m.muscles) : [],
+      };
+    });
+  },
+
+  async addCompletedSetToHistoryExercise(
+    workoutExerciseId: string,
+    defaults?: { weightKg?: number; reps?: number; setType?: SetType }
+  ): Promise<WorkoutSet> {
+    const db = await getDatabase();
+    const maxRow = await db.getFirstAsync<{ max_order: number | null }>(
+      'SELECT MAX(set_order) AS max_order FROM workout_sets WHERE workout_exercise_id = ? AND deleted_at IS NULL',
+      [workoutExerciseId]
+    );
+    const nextOrder = (maxRow?.max_order ?? -1) + 1;
+    const meta = createSyncMetadata();
+    const setType = defaults?.setType ?? 'normal';
+    const weightKg = defaults?.weightKg ?? 0;
+    const reps = defaults?.reps ?? 8;
+
+    await db.runAsync(
+      `INSERT INTO workout_sets (
+        id, workout_exercise_id, set_order, set_type, weight_kg, reps, rir,
+        is_completed, completed_at, is_pr_weight, is_pr_1rm, is_pr_volume,
+        created_at, updated_at, deleted_at, sync_status
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, 0, 0, 0, ?, ?, NULL, 'dirty')`,
+      [
+        meta.id,
+        workoutExerciseId,
+        nextOrder,
+        setType,
+        weightKg,
+        reps,
+        meta.created_at,
+        meta.created_at,
+        meta.updated_at,
+      ]
+    );
+
+    return {
+      ...meta,
+      workout_exercise_id: workoutExerciseId,
+      set_order: nextOrder,
+      set_type: setType,
+      weight_kg: weightKg,
+      reps,
+      rir: null,
+      is_completed: true,
+      completed_at: meta.created_at,
+      is_pr_weight: false,
+      is_pr_1rm: false,
+      is_pr_volume: false,
+    };
+  },
+
+  async repeatWorkoutAsNew(sourceWorkoutId: string): Promise<HydratedActiveWorkout> {
+    const db = await getDatabase();
+    const source = await this.getHydratedActiveWorkout(sourceWorkoutId);
+    if (!source) {
+      throw new Error('Source workout not found.');
+    }
+
+    const workoutMeta = createSyncMetadata();
+    const supersetRemap = new Map<string, string>();
+
+    await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        `INSERT INTO workouts (
+          id, routine_id, name, started_at, finished_at, duration_seconds,
+          notes, is_completed, created_at, updated_at, deleted_at, sync_status
+        ) VALUES (?, ?, ?, ?, NULL, 0, '', 0, ?, ?, NULL, 'dirty')`,
+        [
+          workoutMeta.id,
+          source.workout.routine_id,
+          source.workout.name,
+          workoutMeta.created_at,
+          workoutMeta.created_at,
+          workoutMeta.updated_at,
+        ]
+      );
+
+      for (let idx = 0; idx < source.exercises.length; idx++) {
+        const srcBlock = source.exercises[idx];
+        const weMeta = createSyncMetadata();
+
+        let nextSuperset: string | null = null;
+        if (srcBlock.superset_group_id) {
+          const existing = supersetRemap.get(srcBlock.superset_group_id);
+          if (existing) {
+            nextSuperset = existing;
+          } else {
+            const fresh = generateId();
+            supersetRemap.set(srcBlock.superset_group_id, fresh);
+            nextSuperset = fresh;
+          }
+        }
+
+        await db.runAsync(
+          `INSERT INTO workout_exercises (
+            id, workout_id, exercise_id, sort_order, superset_group_id,
+            session_note, created_at, updated_at, deleted_at, sync_status
+          ) VALUES (?, ?, ?, ?, ?, '', ?, ?, NULL, 'dirty')`,
+          [
+            weMeta.id,
+            workoutMeta.id,
+            srcBlock.exercise_id,
+            idx,
+            nextSuperset,
+            weMeta.created_at,
+            weMeta.updated_at,
+          ]
+        );
+
+        const templateSets =
+          srcBlock.sets.length > 0
+            ? srcBlock.sets
+            : [{ set_type: 'normal' as SetType, weight_kg: 0, reps: 0 }];
+
+        for (let sIdx = 0; sIdx < templateSets.length; sIdx++) {
+          const srcSet = templateSets[sIdx];
+          const setMeta = createSyncMetadata();
+          const isWarmup = srcSet.set_type === 'warmup';
+          await db.runAsync(
+            `INSERT INTO workout_sets (
+              id, workout_exercise_id, set_order, set_type, weight_kg, reps, rir,
+              is_completed, completed_at, is_pr_weight, is_pr_1rm, is_pr_volume,
+              created_at, updated_at, deleted_at, sync_status
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, NULL, 0, 0, 0, ?, ?, NULL, 'dirty')`,
+            [
+              setMeta.id,
+              weMeta.id,
+              sIdx,
+              srcSet.set_type,
+              isWarmup ? srcSet.weight_kg : 0,
+              isWarmup ? srcSet.reps : 0,
+              setMeta.created_at,
+              setMeta.updated_at,
+            ]
+          );
+        }
+      }
+    });
+
+    const fresh = await this.getHydratedActiveWorkout(workoutMeta.id);
+    if (!fresh) {
+      throw new Error('Failed to hydrate repeated workout.');
+    }
+    return fresh;
   },
 
   async listWorkoutExercises(workoutId: string): Promise<WorkoutExercise[]> {
